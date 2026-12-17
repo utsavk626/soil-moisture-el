@@ -44,7 +44,7 @@ li{margin:4px 0}.tag{font-weight:600}
   <label>Water where moisture is below <b id="thrv">40</b>%<input id="thr" type="range" min="20" max="70" value="40"></label>
   <label>Map layer
     <select id="layer"><option value="plan">Watering plan</option><option value="moisture">Soil moisture</option><option value="temp">Soil temperature</option></select></label>
-  <div id="devbox"><button id="conn">Connect Mega (USB)</button><p id="dev" class="mute">Not connected. Use Chrome or Edge.</p></div>
+  <div id="devbox"><p id="dev" class="mute">Mega: checking…</p></div>
   <p id="link" class="mute"></p>
 </aside>
 <section>
@@ -98,7 +98,8 @@ async function generate() {
 async function pull() {
   try {
     const s = await api('/api/state');
-    $('link').textContent = 'Server connected. Waiting for the device.';
+    if ($('link').textContent.startsWith('Server offline')) $('link').textContent = '';
+    $('dev').textContent = s.device ? 'Mega connected on ' + s.device : 'Mega not found. Plug it in, close the Serial Monitor, restart server.py';
     if (s.plot && (!plot || plot.stamp !== s.plot.stamp)) { plot = s.plot; $('L').value = plot.L; $('B').value = plot.B; }
     readings = s.readings; current = s.current; draw();
   } catch (e) { $('link').textContent = 'Server offline. Start it with: python server.py'; }
@@ -132,34 +133,15 @@ function setMode(m) {
   if (m === 'live') { pull(); poller = setInterval(pull, 2000); } else draw();
 }
 
-/* ---------- Mega over USB (Web Serial, Chrome/Edge) ---------- */
-let writer = null, onLine = null;
-async function connectDevice() {
-  if (!('serial' in navigator)) { alert('Web Serial needs Chrome or Edge.'); return; }
-  try {
-    const port = await navigator.serial.requestPort();
-    await port.open({ baudRate: 9600 });
-    writer = port.writable.getWriter();
-    const dec = new TextDecoderStream(); port.readable.pipeTo(dec.writable);
-    const reader = dec.readable.getReader(); let buf = '';
-    (async () => { for (;;) {
-      const { value, done } = await reader.read(); if (done) break;
-      buf += value; let i;
-      while ((i = buf.indexOf('\n')) >= 0) {
-        const line = buf.slice(0, i).trim(); buf = buf.slice(i + 1);
-        try { if (line[0] === '{' && onLine) onLine(JSON.parse(line)); } catch (_) {}
-      } } })();
-    $('dev').textContent = 'Starting up…'; await new Promise(r => setTimeout(r, 2000));  // the Mega resets when the port opens
-    $('dev').textContent = 'Mega connected';
-  } catch (e) { $('dev').textContent = 'Could not open the port. Close the Arduino Serial Monitor first.'; }
-}
+/* ---------- Take a reading: the server asks the Mega over USB ---------- */
 async function takeReading() {
-  if (!writer) { alert('Connect the Mega first.'); return; }
   if (!plot || current >= plot.points.length) return;
-  const r = await new Promise((res, rej) => { onLine = res; writer.write(new TextEncoder().encode('R')); setTimeout(() => rej(), 5000); }).catch(() => null);
-  onLine = null;
-  if (!r || r.error) { $('link').textContent = 'No valid reading. Check the DHT11 and soil sensor wiring.'; return; }
-  try { await api('/api/reading', 'POST', { point: current, ...r }); pull(); } catch (e) { $('link').textContent = 'Server offline. Start it with: python server.py'; }
+  $('link').textContent = 'Reading… (about 1 second)';
+  try {
+    const r = await fetch('/api/measure', { method: 'POST' }), j = await r.json();
+    $('link').textContent = r.ok ? '' : j.error;
+    if (r.ok) pull();
+  } catch (e) { $('link').textContent = 'Server offline. Start it with: python server.py'; }
 }
 
 /* ---------- 4. Heatmap (inverse-distance weighting) ---------- */
@@ -255,7 +237,7 @@ function draw() {
 }
 
 /* ---------- wiring ---------- */
-$('conn').onclick = connectDevice; $('take').onclick = takeReading; $('gen').onclick = generate; $('demoRun').onclick = startDemo;
+$('take').onclick = takeReading; $('gen').onclick = generate; $('demoRun').onclick = startDemo;
 $('mLive').onclick = () => setMode('live'); $('mDemo').onclick = () => setMode('demo');
 $('thr').oninput = $('layer').onchange = draw; window.onresize = draw;
 $('map').onclick = async e => {
