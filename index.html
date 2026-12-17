@@ -1,0 +1,270 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Field water map</title>
+<link href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;600;800&display=swap" rel="stylesheet">
+<style>
+:root{--ground:#E4EAE0;--panel:#F5F7F1;--ink:#17261F;--mute:#5B6B60;--line:#BAC6B6;--accent:#14566B}
+*{box-sizing:border-box}
+body{margin:0;background:var(--ground);color:var(--ink);font:16px/1.5 "Schibsted Grotesk",system-ui,sans-serif}
+main{display:grid;grid-template-columns:290px 1fr;gap:24px;max-width:1180px;margin:auto;padding:20px}
+@media(max-width:860px){main{grid-template-columns:1fr}}
+aside{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:18px;align-self:start}
+h1{font-size:1.5rem;font-weight:800;margin:0 0 14px;letter-spacing:-.01em}
+label{display:block;font-size:.9rem;color:var(--mute);margin:12px 0 0}
+input,select{width:100%;font:inherit;color:var(--ink);padding:7px 9px;margin-top:3px;border:1px solid var(--line);border-radius:6px;background:#fff}
+input[type=range]{padding:0}
+button{font:inherit;font-weight:600;padding:8px 12px;border-radius:6px;border:1px solid var(--accent);background:none;color:var(--accent);cursor:pointer}
+button.on,button.primary{background:var(--accent);color:#fff}
+button:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid #E0A526;outline-offset:2px}
+.seg{display:flex}.seg button{flex:1;border-radius:0}.seg button:first-child{border-radius:6px 0 0 6px}.seg button:last-child{border-radius:0 6px 6px 0}
+.row{display:flex;gap:8px;margin-top:14px}.row button{flex:1}
+.mute{color:var(--mute);font-size:.88rem}
+#step{background:var(--accent);color:#fff;padding:14px 18px;border-radius:10px;font-size:1.15rem;font-weight:600;margin-bottom:14px}
+canvas{display:block;border:2px solid var(--ink);border-radius:4px;max-width:100%}
+#legend{display:flex;align-items:center;gap:10px;margin-top:10px;font-size:.85rem}
+#bar{flex:0 0 220px;height:12px;border-radius:6px}
+table{border-collapse:collapse;font-size:.9rem;margin-bottom:16px}th,td{text-align:left;padding:3px 14px 3px 0;border-bottom:1px solid var(--line)}tr.now td{font-weight:800;color:var(--accent)}
+li{margin:4px 0}.tag{font-weight:600}
+</style>
+</head>
+<body>
+<main>
+<aside>
+  <h1>Field water map</h1>
+  <div class="seg"><button id="mLive">Live (ESP32)</button><button id="mDemo" class="on">Demo</button></div>
+  <label>Length (m)<input id="L" type="number" value="60" min="5"></label>
+  <label>Breadth (m)<input id="B" type="number" value="40" min="5"></label>
+  <label>Sample points (approx.)<input id="N" type="number" value="20" min="4" max="60"></label>
+  <label>Sampling pattern
+    <select id="method"><option value="zigzag">Zigzag (staggered rows)</option><option value="grid">Grid (cell centres)</option></select></label>
+  <div class="row"><button class="primary" id="gen">Generate points</button><button id="demoRun">Run demo</button></div>
+  <label>Water where moisture is below <b id="thrv">40</b>%<input id="thr" type="range" min="20" max="70" value="40"></label>
+  <label>Map layer
+    <select id="layer"><option value="plan">Watering plan</option><option value="moisture">Soil moisture</option><option value="temp">Soil temperature</option></select></label>
+  <div id="devbox"><button id="conn">Connect Mega (USB)</button><p id="dev" class="mute">Not connected. Use Chrome or Edge.</p></div>
+  <p id="link" class="mute"></p>
+</aside>
+<section>
+  <div id="step"></div>
+  <div id="takebox" style="margin-bottom:14px"><button class="primary" id="take">Take reading at current point</button></div>
+  <canvas id="map"></canvas>
+  <div id="legend"></div>
+  <p id="cap" class="mute"></p>
+  <div id="pts"></div>
+  <div id="plan"></div>
+</section>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+let plot = null, readings = {}, current = 0, mode = 'demo', demoTimer = null, poller = null, truth = null;
+
+/* ---------- 1. Sampling-point model ---------- */
+// Rows run across the breadth, points along the length. The walking order snakes:
+// left->right on one row, right->left on the next.
+// zigzag = odd rows shifted sideways so points are staggered; grid = points at cell centres.
+function makePoints(L, B, n, method) {
+  const C = Math.max(2, Math.round(Math.sqrt(n * L / B))), R = Math.max(2, Math.round(n / C)), out = [];
+  for (let r = 0; r < R; r++) {
+    const row = [];
+    for (let c = 0; c < C; c++) {
+      const f = method === 'zigzag' ? c + (r % 2 ? 0.75 : 0.25) : c + 0.5;
+      row.push({ x: f * L / C, y: (r + 0.5) * B / R });
+    }
+    if (r % 2) row.reverse();
+    out.push(...row);
+  }
+  return out.map((p, i) => ({ id: i, x: +p.x.toFixed(1), y: +p.y.toFixed(1) }));
+}
+
+async function api(url, method = 'GET', body) {
+  const r = await fetch(url, { method, headers: { 'Content-Type': 'application/json' }, body: body && JSON.stringify(body) });
+  if (!r.ok) throw new Error(r.status);
+  return r.json();
+}
+
+async function generate() {
+  const L = +$('L').value, B = +$('B').value, n = +$('N').value;
+  if (!(L > 0 && B > 0 && n >= 4)) { alert('Enter a length, a breadth and at least 4 points.'); return; }
+  stopDemo(); readings = {}; current = 0;
+  plot = { L, B, method: $('method').value, stamp: Date.now(), points: makePoints(L, B, n, $('method').value) };
+  if (mode === 'live') { try { await api('/api/plot', 'POST', plot); } catch (e) { pull(); } }
+  draw();
+}
+
+/* ---------- 2. Live mode: poll the Flask server that the ESP32 posts to ---------- */
+async function pull() {
+  try {
+    const s = await api('/api/state');
+    $('link').textContent = 'Server connected. Waiting for the device.';
+    if (s.plot && (!plot || plot.stamp !== s.plot.stamp)) { plot = s.plot; $('L').value = plot.L; $('B').value = plot.B; }
+    readings = s.readings; current = s.current; draw();
+  } catch (e) { $('link').textContent = 'Server offline. Start it with: python server.py'; }
+}
+
+/* ---------- 3. Demo mode: a hidden made-up field produces fake readings ---------- */
+function truthAt(x, y) {
+  const u = x / plot.L, v = y / plot.B, dry = Math.exp(-((u - truth.u) ** 2 + (v - truth.v) ** 2) / 0.05);
+  const m = 62 + 14 * Math.sin(u * 4 + truth.p) * Math.cos(v * 3) - 38 * dry + (Math.random() - .5) * 4;
+  return { m: Math.max(5, Math.min(95, m)), t: 27 + 7 * u + 3 * dry + (Math.random() - .5) };
+}
+function startDemo() {
+  if (!plot) { generate(); }
+  stopDemo(); readings = {}; current = 0;
+  truth = { u: Math.random(), v: Math.random(), p: Math.random() * 6 };
+  demoTimer = setInterval(() => {
+    if (current >= plot.points.length) { stopDemo(); return; }
+    const p = plot.points[current], t = truthAt(p.x, p.y);
+    readings[p.id] = { moisture: +t.m.toFixed(1), temp: +t.t.toFixed(1), humidity: Math.round(55 - t.m / 5) };
+    current++; draw();
+  }, 700);
+}
+function stopDemo() { clearInterval(demoTimer); demoTimer = null; }
+
+function setMode(m) {
+  mode = m; stopDemo(); clearInterval(poller); readings = {}; current = 0;
+  $('mLive').classList.toggle('on', m === 'live'); $('mDemo').classList.toggle('on', m === 'demo');
+  $('demoRun').style.display = m === 'demo' ? '' : 'none';
+  $('devbox').style.display = $('takebox').style.display = m === 'live' ? '' : 'none';
+  $('link').textContent = '';
+  if (m === 'live') { pull(); poller = setInterval(pull, 2000); } else draw();
+}
+
+/* ---------- Mega over USB (Web Serial, Chrome/Edge) ---------- */
+let writer = null, onLine = null;
+async function connectDevice() {
+  if (!('serial' in navigator)) { alert('Web Serial needs Chrome or Edge.'); return; }
+  try {
+    const port = await navigator.serial.requestPort();
+    await port.open({ baudRate: 9600 });
+    writer = port.writable.getWriter();
+    const dec = new TextDecoderStream(); port.readable.pipeTo(dec.writable);
+    const reader = dec.readable.getReader(); let buf = '';
+    (async () => { for (;;) {
+      const { value, done } = await reader.read(); if (done) break;
+      buf += value; let i;
+      while ((i = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, i).trim(); buf = buf.slice(i + 1);
+        try { if (line[0] === '{' && onLine) onLine(JSON.parse(line)); } catch (_) {}
+      } } })();
+    $('dev').textContent = 'Starting up…'; await new Promise(r => setTimeout(r, 2000));  // the Mega resets when the port opens
+    $('dev').textContent = 'Mega connected';
+  } catch (e) { $('dev').textContent = 'Could not open the port. Close the Arduino Serial Monitor first.'; }
+}
+async function takeReading() {
+  if (!writer) { alert('Connect the Mega first.'); return; }
+  if (!plot || current >= plot.points.length) return;
+  const r = await new Promise((res, rej) => { onLine = res; writer.write(new TextEncoder().encode('R')); setTimeout(() => rej(), 5000); }).catch(() => null);
+  onLine = null;
+  if (!r || r.error) { $('link').textContent = 'No valid reading. Check the DHT11 and soil sensor wiring.'; return; }
+  try { await api('/api/reading', 'POST', { point: current, ...r }); pull(); } catch (e) { $('link').textContent = 'Server offline. Start it with: python server.py'; }
+}
+
+/* ---------- 4. Heatmap (inverse-distance weighting) ---------- */
+const THR = () => +$('thr').value;
+const cls = m => m < THR() ? 0 : m < THR() + 15 ? 1 : 2;
+const PLAN = [{ n: 'Water now', c: [176, 74, 30] }, { n: 'Check in 2 days', c: [217, 164, 65] }, { n: 'Fine for now', c: [44, 127, 143] }];
+const RAMP = {
+  moisture: [[0, [169, 68, 31]], [35, [217, 164, 65]], [55, [233, 227, 176]], [100, [29, 108, 140]]],
+  temp: [[15, [60, 120, 190]], [28, [240, 230, 170]], [45, [190, 50, 40]]]
+};
+function ramp(s, v) {
+  if (v <= s[0][0]) return s[0][1];
+  for (let i = 1; i < s.length; i++) if (v <= s[i][0]) {
+    const [a, ca] = s[i - 1], [b, cb] = s[i], f = (v - a) / (b - a);
+    return ca.map((c, k) => c + (cb[k] - c) * f);
+  }
+  return s[s.length - 1][1];
+}
+function idw(x, y, key, pts) {
+  let s = 0, w = 0;
+  for (const p of pts) {
+    const d = (p.x - x) ** 2 + (p.y - y) ** 2;
+    if (d < 1e-6) return p[key];
+    s += p[key] / d; w += 1 / d;
+  }
+  return s / w;
+}
+
+function draw() {
+  const cv = $('map'), layer = $('layer').value;
+  $('thrv').textContent = THR();
+  if (!plot) { cv.width = 600; cv.height = 300; cv.getContext('2d').clearRect(0, 0, 600, 300); $('step').textContent = 'Enter your field size, then press Generate points.'; $('plan').innerHTML = ''; $('pts').innerHTML = ''; $('legend').innerHTML = ''; $('cap').textContent = ''; return; }
+  const W = Math.round(Math.min($('map').parentElement.clientWidth - 4, 640 * plot.L / plot.B)), H = Math.round(W * plot.B / plot.L);
+  cv.width = W; cv.height = H;
+  const g = cv.getContext('2d'), px = p => [p.x / plot.L * W, p.y / plot.B * H];
+  const have = plot.points.filter(p => readings[p.id]).map(p => ({ id: p.id, x: p.x, y: p.y, moisture: readings[p.id].moisture, temp: readings[p.id].temp }));
+  let dryCells = 0;
+
+  g.fillStyle = '#F5F7F1'; g.fillRect(0, 0, W, H);
+  if (have.length) {
+    const gw = Math.max(8, Math.round(80 * Math.min(1, plot.L / plot.B))), gh = Math.max(8, Math.round(80 * Math.min(1, plot.B / plot.L)));
+    const oc = document.createElement('canvas'); oc.width = gw; oc.height = gh;
+    const oc2 = oc.getContext('2d'), img = oc2.createImageData(gw, gh);
+    for (let j = 0; j < gh; j++) for (let i = 0; i < gw; i++) {
+      const x = (i + .5) / gw * plot.L, y = (j + .5) / gh * plot.B, m = idw(x, y, 'moisture', have);
+      if (m < THR()) dryCells++;
+      const c = layer === 'plan' ? PLAN[cls(m)].c : layer === 'temp' ? ramp(RAMP.temp, idw(x, y, 'temp', have)) : ramp(RAMP.moisture, m);
+      img.data.set([c[0], c[1], c[2], 255], (j * gw + i) * 4);
+    }
+    oc2.putImageData(img, 0, 0);
+    g.imageSmoothingEnabled = layer !== 'plan'; g.drawImage(oc, 0, 0, W, H);
+    dryCells = Math.round(100 * dryCells / (gw * gh));
+  }
+
+  // walking path + points
+  g.strokeStyle = 'rgba(23,38,31,.45)'; g.setLineDash([5, 4]); g.lineWidth = 1.5; g.beginPath();
+  plot.points.forEach((p, i) => { const [x, y] = px(p); i ? g.lineTo(x, y) : g.moveTo(x, y); }); g.stroke(); g.setLineDash([]);
+  g.textAlign = 'center';
+  const B12 = '600 12px "Schibsted Grotesk",sans-serif';
+  const label = (t, x, y, base, font) => { g.font = font; g.textBaseline = base; g.lineWidth = 3; g.strokeStyle = 'rgba(245,247,241,.9)'; g.strokeText(t, x, y); g.fillStyle = '#17261F'; g.fillText(t, x, y); };
+  for (const p of plot.points) {
+    const [x, y] = px(p), r = readings[p.id], isNow = p.id === current;
+    g.beginPath(); g.arc(x, y, isNow ? 14 : 11, 0, 7); g.fillStyle = '#fff'; g.fill();
+    g.lineWidth = isNow ? 4 : 2; g.strokeStyle = isNow ? '#14566B' : (r && r.moisture < THR() ? '#B04A1E' : '#17261F'); g.stroke();
+    label(p.id + 1, x, y + 1, 'middle', B12);
+    label(`(${p.x}, ${p.y})`, x, y - 15, 'bottom', '11px "Schibsted Grotesk",sans-serif');
+    if (r) label(layer === 'temp' ? r.temp + '°' : r.moisture + '%', x, y + 16, 'top', B12);
+  }
+
+  // banner
+  const n = plot.points.length, step = $('step');
+  if (current >= n) step.textContent = `All ${n} points measured.` + (have.length ? ` Water the orange areas first (about ${dryCells}% of the field).` : '');
+  else { const p = plot.points[current];
+    step.textContent = `Go to point ${current + 1}: ${p.x} m along the length, ${p.y} m across.` + (mode === 'live' ? ' Push the probe into the soil, then press Take reading.' : ' The demo is taking a reading.'); }
+
+  // legend + caption
+  $('legend').innerHTML = layer === 'plan'
+    ? PLAN.map(c => `<span><b style="color:rgb(${c.c})">■</b> ${c.n}</span>`).join('&nbsp;&nbsp;')
+    : `<span>${layer === 'temp' ? '15°C' : '0% dry'}</span><div id="bar" style="background:linear-gradient(90deg,${RAMP[layer].map(([v, c], i, a) => `rgb(${c}) ${Math.round(i / (a.length - 1) * 100)}%`).join(',')})"></div><span>${layer === 'temp' ? '45°C' : '100% wet'}</span>`;
+  $('cap').textContent = `Field ${plot.L} m × ${plot.B} m. Numbers are measurement points; the dashed line is the walking order. ${mode === 'live' ? 'Click a point to measure it again.' : ''}`;
+
+  // list of all points with their coordinates
+  $('pts').innerHTML = `<h2>Measurement points</h2><table><tr><th>Point</th><th>Along length (m)</th><th>Across breadth (m)</th><th>Moisture</th><th>Temp</th></tr>${plot.points.map(p => { const r = readings[p.id]; return `<tr${p.id === current ? ' class="now"' : ''}><td>${p.id + 1}</td><td>${p.x}</td><td>${p.y}</td><td>${r ? r.moisture + '%' : '-'}</td><td>${r ? r.temp + '°C' : '-'}</td></tr>`; }).join('')}</table>`;
+
+  // watering instructions
+  if (!have.length) { $('plan').innerHTML = ''; return; }
+  const sorted = [...have].sort((a, b) => a.moisture - b.moisture), dryPts = sorted.filter(p => p.moisture < THR());
+  const hot = have.reduce((s, p) => s + p.temp, 0) / have.length;
+  $('plan').innerHTML = `<h2>What to water</h2><p>${dryPts.length
+    ? `About <b>${dryCells}%</b> of the field is below ${THR()}% moisture. Start with point${dryPts.length > 1 ? 's' : ''} ${dryPts.slice(0, 4).map(p => p.id + 1).join(', ')}.`
+    : 'Nothing is below your moisture limit yet.'}${hot > 35 ? ` Soil averages ${hot.toFixed(0)}°C, so water early morning or evening.` : ''}</p>
+    <ul>${sorted.map(p => { const k = cls(p.moisture); return `<li>Point ${p.id + 1} (${plot.points[p.id].x} m, ${plot.points[p.id].y} m): ${p.moisture}% <span class="tag" style="color:rgb(${PLAN[k].c})">${PLAN[k].n}</span></li>`; }).join('')}</ul>`;
+}
+
+/* ---------- wiring ---------- */
+$('conn').onclick = connectDevice; $('take').onclick = takeReading; $('gen').onclick = generate; $('demoRun').onclick = startDemo;
+$('mLive').onclick = () => setMode('live'); $('mDemo').onclick = () => setMode('demo');
+$('thr').oninput = $('layer').onchange = draw; window.onresize = draw;
+$('map').onclick = async e => {
+  if (mode !== 'live' || !plot) return;
+  const r = e.target.getBoundingClientRect(), mx = e.clientX - r.left, my = e.clientY - r.top;
+  const hit = plot.points.find(p => Math.hypot(p.x / plot.L * r.width - mx, p.y / plot.B * r.height - my) < 16);
+  if (hit) { try { await api('/api/current', 'POST', { id: hit.id }); current = hit.id; draw(); } catch (_) {} }
+};
+setMode('demo');
+</script>
+</body>
+</html>
